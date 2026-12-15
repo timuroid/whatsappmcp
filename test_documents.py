@@ -153,7 +153,7 @@ class DocumentSearchTest(unittest.TestCase):
     def test_delete_while_parsing_cannot_recreate_document(self):
         chat = self.upload("sample.md", b"confidential")
 
-        def remove(*_):
+        def remove(*_, **kwargs):
             ArchiveHub().delete_chat(self.state, chat)
             return {"status": "indexed", "pages": ["confidential"]}
 
@@ -198,6 +198,8 @@ class DocumentSearchTest(unittest.TestCase):
         page[NameObject("/Contents")] = pdf._add_object(stream)
         path = self.state.parent / "scan.pdf"
         pdf.write(path)
+        if shutil.which("prlimit") and shutil.which("pdftotext"):
+            self.assertEqual(extract_document(path, "application/pdf", defer_ocr=True)["status"], "pending_ocr")
         result = extract_document(path, "application/pdf")
         self.assertEqual(result["ocr_pages"], 1)
         self.assertIn("meeting", result["pages"][0].lower())

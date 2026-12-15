@@ -108,21 +108,22 @@ def index_document(state):
         with database(state, writable=True):
             pass
     with database(state) as db:
-        row = db.execute(f"""SELECT digest,mime FROM documents d WHERE status='pending' AND {ACTIVE}
-                             ORDER BY size LIMIT 1""").fetchone()
+        row = db.execute(f"""SELECT digest,mime,status FROM documents d
+                             WHERE status IN ('pending','pending_ocr') AND {ACTIVE}
+                             ORDER BY status,size LIMIT 1""").fetchone()
     if not row:
         return 0
     checksum = row["digest"]
     path = attachment_blob(state, {"digest": checksum, "status": "downloaded"})
     # No SQLite transaction or archive import lock while a parser is running.
-    result = extract_document(path, row["mime"])
+    result = extract_document(path, row["mime"], defer_ocr=row["status"] == "pending")
     pages = result.get("pages", [])
     with database(state, writable=True) as db:
         db.execute("BEGIN IMMEDIATE")
         changed = db.execute(f"""UPDATE documents AS d SET status=?,mime=?,text=?,pages=?,ocr_pages=?
-                                 WHERE digest=? AND status='pending' AND {ACTIVE}""",
+                                 WHERE digest=? AND status=? AND {ACTIVE}""",
                              (result["status"], result.get("mime") or row["mime"], "\n\n".join(pages),
-                              len(pages), result.get("ocr_pages", 0), checksum))
+                              len(pages), result.get("ocr_pages", 0), checksum, row["status"]))
         if not changed.rowcount:
             return 0
         model = get_meta(db, "model")
@@ -165,7 +166,7 @@ def indexed_text(db, checksum, offset):
     row = db.execute("""SELECT mime,status,substr(text,?,?) AS excerpt,length(text) AS chars,
                                pages,ocr_pages FROM documents WHERE digest=?""",
                      (offset + 1, MAX_DOCUMENT_CHARS, checksum)).fetchone()
-    if not row or row["status"] == "pending":
+    if not row or row["status"] in ("pending", "pending_ocr"):
         return None
     if not row["chars"]:
         raise ValueError(f"No readable text in this document ({row['status']})")

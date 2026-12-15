@@ -25,7 +25,12 @@ MAX_XML = 32 * 1024**2
 DRAWING = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 
 
-def extract_document(path, mime):
+def parser_env():
+    return {"PATH": os.defpath + os.pathsep + os.environ.get("PATH", ""),
+            "OMP_THREAD_LIMIT": "1", "LANG": "C.UTF-8"}
+
+
+def extract_document(path, mime, *, defer_ocr=False):
     if path is None:
         return {"status": "missing"}
     try:
@@ -33,11 +38,21 @@ def extract_document(path, mime):
         with path.open("rb") as source:
             if os.fstat(source.fileno()).st_size > MAX_BYTES:
                 return {"status": "too_large"}
+            # Most reports have a text layer. Run Poppler directly under the same limits
+            # and process slow OCR jobs after the native text queue has drained.
+            if (defer_ocr and mime == PDF and sys.platform == "linux"
+                    and shutil.which("prlimit") and shutil.which("pdftotext")):
+                options = {"user": 65534, "group": 65534, "extra_groups": ()} if os.getuid() == 0 else {}
+                data = convert(["prlimit", "--as=1073741824", "--cpu=60", "--fsize=33554432",
+                                "--core=0", "--", *pdf_command()], source, env=parser_env(), **options)
+                pages = split_pages(data)
+                if any(len(page.strip()) < 12 for page in pages[:MAX_PAGES]):
+                    return {"status": "pending_ocr"}
+                return collect_pages(pages, {"status": "indexed", "mime": PDF, "pages": []})
             child = subprocess.run(
                 [sys.executable, "-B", str(Path(__file__).resolve()), mime or ""],
                 stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                env={"PATH": os.defpath + os.pathsep + os.environ.get("PATH", ""),
-                     "OMP_THREAD_LIMIT": "1", "LANG": "C.UTF-8"},
+                env=parser_env(),
                 timeout=300, check=True,
             )
         return json.loads(child.stdout)
@@ -47,21 +62,29 @@ def extract_document(path, mime):
         return {"status": "failed"}
 
 
-def convert(args, source=None, timeout=40):
+def convert(args, source=None, timeout=40, **options):
     # Limit decompressed output on disk as well as parser memory in the worker.
     with tempfile.TemporaryFile() as output:
         subprocess.run(args, stdin=source or subprocess.DEVNULL, stdout=output,
-                       stderr=subprocess.DEVNULL, timeout=timeout, check=True)
+                       stderr=subprocess.DEVNULL, timeout=timeout, check=True, **options)
         output.seek(0)
         return output.read(32 * 1024**2)
 
 
+def pdf_command():
+    return ["pdftotext", "-q", "-enc", "UTF-8", "-l", str(MAX_PAGES + 1), "-", "-"]
+
+
+def split_pages(data):
+    pages = data.decode("utf-8").split("\f")
+    if pages and not pages[-1]:
+        pages.pop()
+    return pages
+
+
 def pdf_pages(source, result):
     if shutil.which("pdftotext"):
-        data = convert(["pdftotext", "-q", "-enc", "UTF-8", "-l", str(MAX_PAGES + 1), "-", "-"], source)
-        pages = data.decode("utf-8").split("\f")
-        if pages and not pages[-1]:
-            pages.pop()
+        pages = split_pages(convert(pdf_command(), source))
     else:
         # Portable fallback for installations without Poppler.
         from pypdf import PdfReader, apply_configuration
@@ -92,7 +115,7 @@ def pdf_pages(source, result):
         yield page
 
 
-def office_pages(source, mime, result):
+def office_pages(source, result):
     with ZipFile(source) as bundle:
         if sum(item.file_size for item in bundle.infolist()) > 128 * 1024**2:
             raise ValueError("Office expansion limit")
@@ -119,10 +142,15 @@ def read_pages(source, mime, result):
         result["mime"] = PDF
         yield from pdf_pages(source, result)
     elif prefix.startswith(b"PK\x03\x04"):
-        yield from office_pages(source, mime, result)
-    elif mime in (DOC, XLS):
-        command = ["antiword", "-m", "UTF-8.txt", "-"] if mime == DOC else ["xls2csv", "-d", "utf-8"]
-        yield convert(command, source).decode("utf-8", "replace")
+        yield from office_pages(source, result)
+    elif mime == DOC:
+        yield convert(["antiword", "-m", "UTF-8.txt", "-"], source).decode("utf-8", "replace")
+    elif mime == XLS:
+        # xls2csv requires a seekable named input even if stdin already points to a file.
+        with tempfile.NamedTemporaryFile(suffix=".xls") as book:
+            shutil.copyfileobj(source, book)
+            book.flush()
+            yield convert(["xls2csv", "-d", "utf-8", book.name]).decode("utf-8", "replace")
     elif mime in PLAIN or (prefix and b"\x00" not in prefix):
         result["mime"] = mime if mime in PLAIN else "text/plain"
         yield source.read(4 * MAX_CHARS + 4).decode("utf-8-sig")
@@ -132,8 +160,12 @@ def read_pages(source, mime, result):
 
 def read_document(source, mime):
     result = {"status": "indexed", "mime": mime, "pages": [], "ocr_pages": 0}
+    return collect_pages(read_pages(source, mime, result), result)
+
+
+def collect_pages(pages, result):
     left = MAX_CHARS
-    for page in read_pages(source, mime, result):
+    for page in pages:
         if len(result["pages"]) >= MAX_PAGES or left <= 0:
             result["status"] = "partial"
             break
@@ -158,6 +190,7 @@ if __name__ == "__main__":
             os.setgroups([])
             os.setgid(65534)
             os.setuid(65534)
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
         resource.setrlimit(resource.RLIMIT_FSIZE, (32 * 1024**2, 32 * 1024**2))
         resource.setrlimit(resource.RLIMIT_CPU, (60, 60))

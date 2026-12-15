@@ -6,8 +6,6 @@ from zipfile import BadZipFile, ZipFile
 
 from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
-from pypdf import PdfReader, apply_configuration
-from pypdf.errors import PyPdfError
 
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -146,6 +144,9 @@ def pdf_lines(pages):
 
 
 def document_text(path, mime):
+    from pypdf import PdfReader, apply_configuration
+    from pypdf.errors import PyPdfError
+
     if mime not in DOCUMENT_TYPES:
         raise ValueError("Text extraction supports PDF, DOCX, XLSX and UTF-8 TXT")
     if path.stat().st_size > MAX_DOCUMENT_BYTES:
