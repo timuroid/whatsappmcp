@@ -316,6 +316,10 @@ function historyMessage(message) {
       details.append(attachmentLink(message.id, index, "Скачать файл"));
     } else details.append(node("small", "Файл недоступен"));
     if (file.transcript_excerpt) details.append(node("p", file.transcript_excerpt));
+    if (file.document_excerpt) {
+      details.open = true;
+      details.append(documentExcerpt(file));
+    }
     row.append(details);
   });
   if (!message.text && !message.attachments.length) row.append(node("small", "Без текста"));
@@ -330,6 +334,14 @@ function attachmentLink(id, index, label) {
   const link = node("a", label);
   link.href = apiUrl(archiveSection() + "/attachments/" + encodeURIComponent(id) + "/" + index);
   return link;
+}
+
+function documentExcerpt(file) {
+  const block = node("div", "");
+  block.className = "conversation-message-text";
+  block.append(node("small", file.page ? "Страница " + file.page : "Фрагмент документа"),
+               node("p", file.document_excerpt));
+  return block;
 }
 
 function conversationAttachment(id, file, index) {
@@ -378,6 +390,7 @@ function conversationAttachment(id, file, index) {
     }
   }
   attachment.append(card);
+  if (file.document_excerpt) attachment.append(documentExcerpt(file));
   if (file.transcript_excerpt) {
     const transcript = node("details", "");
     transcript.append(node("summary", "Расшифровка"), node("p", file.transcript_excerpt));

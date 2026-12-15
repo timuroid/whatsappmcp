@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -33,6 +34,7 @@ from archive_hub import (
     AUTO_LINKS, AUTO_MATCHES, MATCH_PENDING, MATCH_REVIEW, POLL_INTERVAL, ArchiveHub, queue_match, read_state,
 )
 from attachment_formats import preview_mime
+from document_index import index_document, index_document_vectors
 from manual_import import MAX_TEXT, MAX_TEXT_MIB, MAX_UPLOAD, MAX_UPLOAD_GIB, import_file
 from plugin_access import AccessStore, LOCAL_ORIGIN, USER_COOKIE, USER_SESSION_SECONDS, mcp_origin, user_name
 from retrieval import EmbeddingUnavailable, configured_embedder, history_page
@@ -81,6 +83,32 @@ async def lifespan(_app):
                 await asyncio.gather(*(poll_archive(state) for state in await states()))
             await asyncio.sleep(POLL_INTERVAL)
 
+    async def index_documents():
+        slots = asyncio.Semaphore(2)
+
+        async def process(state):
+            try:
+                # A slow scanned PDF should not stall another account or the WhatsApp poller.
+                while state in await states():
+                    async with slots:
+                        if not await run_in_threadpool(index_document, state):
+                            break
+            except (OSError, sqlite3.Error, ValueError):
+                logging.exception("Could not index a document")
+
+        active = {}
+        try:
+            while True:
+                with suppress(sqlite3.Error):
+                    for state in await states():
+                        if state not in active or active[state].done():
+                            active[state] = asyncio.create_task(process(state))
+                await asyncio.sleep(5)
+        finally:
+            for task in active.values():
+                task.cancel()
+            await asyncio.gather(*active.values(), return_exceptions=True)
+
     async def index_embeddings():
         while True:
             processed = 0
@@ -88,15 +116,18 @@ async def lifespan(_app):
             try:
                 for state in await states():
                     with suppress(sqlite3.Error):
-                        processed += await run_in_threadpool(index_pending_vectors, state, remote_embedder)
+                        if remote_embedder:
+                            processed += await run_in_threadpool(index_pending_vectors, state, remote_embedder)
+                        model = await run_in_threadpool(configured_embedder)
+                        processed += await run_in_threadpool(index_document_vectors, state, model)
                 if processed:
-                    delay = 1
+                    delay = 0.5
             except (EmbeddingUnavailable, sqlite3.Error):
                 delay = 30
             await asyncio.sleep(delay)
 
-    tasks = [asyncio.create_task(schedule())]
-    if remote_embedder:
+    tasks = [asyncio.create_task(schedule()), asyncio.create_task(index_documents())]
+    if remote_embedder or os.environ.get("WA_HISTORY_EMBED_MODEL"):
         tasks.append(asyncio.create_task(index_embeddings()))
     try:
         yield

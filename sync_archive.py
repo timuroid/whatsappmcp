@@ -8,7 +8,17 @@ import time
 from pathlib import Path
 
 from archive import STATE, rebuild_embedding_index, sync, transcribe
-from retrieval import configured_embedder
+from document_index import index_document, index_document_vectors
+from retrieval import EmbeddingUnavailable, configured_embedder
+
+
+def index_documents(state, embedder):
+    extracted = embedded = 0
+    while index_document(state):
+        extracted += 1
+    while count := index_document_vectors(state, embedder):
+        embedded += count
+    return {"documents_processed": extracted, "passages_embedded": embedded}
 
 
 def main():
@@ -22,6 +32,7 @@ def main():
     parser.add_argument("--whisper-model", type=Path, help="local faster-whisper model directory")
     parser.add_argument("--reindex-embeddings", action="store_true",
                         help="rebuild the index in WA_HISTORY_STATE with the configured embedding model")
+    parser.add_argument("--index-documents", action="store_true", help="process pending files in this archive")
     args = parser.parse_args()
     if args.watch is not None and args.watch < 10:
         parser.error("--watch must be at least 10 seconds")
@@ -29,6 +40,11 @@ def main():
         args.whisper_model = args.whisper_model.expanduser().resolve(strict=True)
     state = STATE.expanduser().resolve()
     embedder = configured_embedder()
+    if args.index_documents:
+        if args.reindex_embeddings or args.export_dir or args.watch or args.chat_list or args.whisper_model:
+            parser.error("--index-documents runs on its own")
+        print(json.dumps(index_documents(state, embedder)))
+        return 0
     if args.reindex_embeddings:
         if not embedder or args.export_dir or args.watch or args.chat_list or args.whisper_model:
             parser.error("--reindex-embeddings requires an embedding model and runs on its own")
@@ -50,6 +66,7 @@ def main():
             revision = (snapshot.st_ino, snapshot.st_mtime_ns, selected)
             if revision != last:
                 print(json.dumps(sync(source, state, embedder, chat_ids=selected)), flush=True)
+                print(json.dumps(index_documents(state, embedder)), flush=True)
                 if args.whisper_model:
                     result = transcribe(state, args.whisper_model, embedder)
                     print(json.dumps(result), flush=True)
@@ -57,7 +74,7 @@ def main():
                         last = revision
                 else:
                     last = revision
-        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, EmbeddingUnavailable) as exc:
             print(f"Import did not complete ({type(exc).__name__}). Check snapshot, account and model.",
                   file=sys.stderr, flush=True)
             if args.watch is None:

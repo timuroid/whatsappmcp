@@ -14,6 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from admin_access import ADMIN_LOGIN
+from document_index import SCHEMA as DOCUMENT_SCHEMA, link_documents, migrate_documents
 
 STATE = Path(os.environ.get("WA_HISTORY_STATE", Path(__file__).parent / "state"))
 SNAPSHOT_EXCLUSIONS = "excluded_snapshot_chats"
@@ -81,10 +82,12 @@ def database(state, *, writable=False):
     db = sqlite3.connect(db_path.as_uri() + ("?mode=rw" if writable else "?mode=ro"),
                          uri=True, timeout=30)
     db.row_factory = sqlite3.Row
+    db.create_function("casefold", 1, str.casefold, deterministic=True)
     try:
         if writable:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + DOCUMENT_SCHEMA)
+            migrate_documents(db)
         else:
             db.execute("BEGIN")
         with db:
@@ -110,7 +113,7 @@ def remove_chat_records(db, chat_id):
         FROM messages m, json_each(m.record, '$.attachments') a
         WHERE m.chat_id=?
     """, (chat_id, chat_id)) if isinstance(row[0], str) and re.fullmatch(r"[a-f0-9]{64}", row[0])}
-    for table in ("vectors", "pending_vectors", "manual_messages"):
+    for table in ("vectors", "pending_vectors", "manual_messages", "document_links"):
         db.execute(f"DELETE FROM {table} WHERE id IN (SELECT id FROM messages WHERE chat_id=?)", (chat_id,))
     db.execute("DELETE FROM terms WHERE rowid IN (SELECT rowid FROM messages WHERE chat_id=?)", (chat_id,))
     db.execute("DELETE FROM manual_files WHERE chat_id=?", (chat_id,))
@@ -298,6 +301,7 @@ def rebuild_embedding_index(state, embedder):
         if get_meta(db, "model") != embedder.identity:
             db.execute("DELETE FROM vectors")
             db.execute("DELETE FROM pending_vectors")
+            db.execute("UPDATE document_parts SET embedding=NULL")
             put_meta(db, "model", None)
             prepare_index(db, embedder)
         return db.execute("""SELECT COUNT(*) FROM pending_vectors JOIN messages USING(id)
@@ -348,6 +352,8 @@ def write_message(db, mid, record):
                record=excluded.record, fingerprint=excluded.fingerprint, deleted=excluded.deleted""",
         (mid, record["chat_id"], record["timestamp"], serialized, checksum, bool(record.get("deleted"))),
     )
+    if record.get("attachments") or previous:
+        link_documents(db, mid, record)
     return True
 
 

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import httpx
 
+from document_index import available as documents_available
 from archive import export_author_key, export_owner, get_meta, identifier, utc
 
 
@@ -82,7 +83,7 @@ def message_location(record, *, outgoing=False):
     }
 
 
-def cite(db, row, query="", *, full=False, phone_owner=""):
+def cite(db, row, query="", *, full=False, phone_owner="", passage=None):
     record = json.loads(row["record"])
     text = record.get("text") or record.get("caption") or ""
     source = record.get("source", "wamvp")
@@ -90,12 +91,20 @@ def cite(db, row, query="", *, full=False, phone_owner=""):
         source == "phone_export" and bool(phone_owner) and export_author_key(record["author"]) == phone_owner
     )
     attachments = []
-    for item in record["attachments"] if full else record["attachments"][:3]:
+    items = record["attachments"]
+    if not full and passage:
+        items = sorted(items, key=lambda item: item.get("digest") != passage["digest"])
+    for item in items if full else items[:3]:
         entry = {key: value for key, value in item.items() if key != "digest"}
         transcript = db.execute("SELECT text FROM transcripts WHERE digest=?",
                                 (item.get("digest"),)).fetchone()
         if transcript:
             entry["transcript_excerpt"] = transcript["text"] if full else excerpt(transcript["text"], query, 500)
+        if passage and item.get("digest") == passage["digest"]:
+            entry.update(document_excerpt=passage["body"], document_offset=passage["start"],
+                         index_status=passage["status"])
+            if passage["mime"] == "application/pdf":
+                entry["page"] = passage["page"]
         attachments.append(entry)
     return {
         "id": row["id"],
@@ -138,10 +147,37 @@ def scope(chat, after, before):
     return " AND ".join(where), args
 
 
+def passage_at(db, part):
+    if part is not None:
+        return db.execute("""SELECT p.digest,p.start,p.page,t.body,d.mime,d.status FROM document_parts p
+                             JOIN document_terms t ON t.rowid=p.part JOIN documents d USING(digest)
+                             WHERE p.part=?""", (part,)).fetchone()
+
+
+def document_hits(db, match, where, args, size):
+    rows = db.execute("""SELECT m.id,p.part FROM document_terms
+                         JOIN document_parts p ON p.part=document_terms.rowid
+                         JOIN document_links l ON l.digest=p.digest JOIN messages m ON m.id=l.id
+                         WHERE document_terms MATCH ? AND """ + where + " ORDER BY rank",
+                      [match, *args])
+    hits = {}
+    for row in rows:
+        hits.setdefault(row["id"], row["part"])
+        if len(hits) >= size:
+            break
+    return hits
+
+
 def vector_hits(db, query, embedder, where, args, size):
     import numpy as np
 
-    rows = db.execute("SELECT m.id, v.embedding FROM vectors v JOIN messages m USING(id) WHERE " + where, args)
+    sql = "SELECT m.id,v.embedding,NULL AS part FROM vectors v JOIN messages m USING(id) WHERE " + where
+    if documents_available(db):
+        sql += """ UNION ALL SELECT m.id,p.embedding,p.part FROM document_parts p
+                   JOIN document_links l ON l.digest=p.digest JOIN messages m ON m.id=l.id
+                   WHERE p.embedding IS NOT NULL AND """ + where
+        args = [*args, *args]
+    rows = db.execute(sql, args)
     batch = rows.fetchmany(512)
     if not batch:
         return None
@@ -150,11 +186,11 @@ def vector_hits(db, query, embedder, where, args, size):
     while batch:
         matrix = np.stack([np.frombuffer(row["embedding"], dtype="<f4") for row in batch])
         for row, similarity in zip(batch, matrix @ vector, strict=True):
-            if similarity >= 0.38:
-                mid = row["id"]
-                best[mid] = max(float(similarity), best.get(mid, 0))
+            mid = row["id"]
+            if similarity >= 0.38 and (mid not in best or similarity > best[mid][0]):
+                best[mid] = (float(similarity), row["part"])
         batch = rows.fetchmany(512)
-    return [mid for mid, _ in sorted(best.items(), key=lambda result: (-result[1], result[0]))[:size]]
+    return {mid: best[mid][1] for mid in sorted(best, key=lambda mid: (-best[mid][0], mid))[:size]}
 
 
 def lookup(db, query, *, chat=None, after=None, before=None, limit=8, embedder=None):
@@ -166,10 +202,10 @@ def lookup(db, query, *, chat=None, after=None, before=None, limit=8, embedder=N
     model = get_meta(db, "model")
     if embedder and model not in (None, embedder.identity):
         raise ValueError("Use the same embedding model as in the existing index")
-    db.create_function("casefold", 1, str.casefold, deterministic=True)
     where, args = scope(chat, after, before)
     words = list(dict.fromkeys(terms(query)))
     candidates = []
+    passages = {}
     pool = limit * 4
     if words:
         match = " OR ".join(f'"{word}"' for word in words)
@@ -179,6 +215,9 @@ def lookup(db, query, *, chat=None, after=None, before=None, limit=8, embedder=N
             [match, *args, pool],
         )
         candidates.append([row["id"] for row in rows])
+        if documents_available(db):
+            passages = document_hits(db, match, where, args, pool)
+            candidates.append(list(passages))
     semantic = None
     if model and embedder:
         try:
@@ -186,7 +225,10 @@ def lookup(db, query, *, chat=None, after=None, before=None, limit=8, embedder=N
         except EmbeddingUnavailable:
             pass
         if semantic is not None:
-            candidates.append(semantic)
+            candidates.append(list(semantic))
+            for mid, part in semantic.items():
+                if part is not None:
+                    passages.setdefault(mid, part)
     scores = defaultdict(float)
     for matches in candidates:
         for rank, mid in enumerate(matches, 1):
@@ -196,7 +238,8 @@ def lookup(db, query, *, chat=None, after=None, before=None, limit=8, embedder=N
         "mode": "hybrid" if semantic is not None else "keyword",
         "snapshot_at": get_meta(db, "sync_at"),
         "matches": [
-            cite(db, db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone(), query)
+            cite(db, db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone(), query,
+                 passage=passage_at(db, passages.get(mid)))
             for mid in ordered
         ],
     }
@@ -259,6 +302,7 @@ def history_page(db, chat_id, *, before="", query="", size=40):
     filters += " AND m.chat_id=?"
     args.append(chat_id)
     source = "messages m"
+    hits = {}
     if before:
         cursor = db.execute("SELECT timestamp FROM messages WHERE id=? AND chat_id=?", (before, chat_id)).fetchone()
         if not cursor:
@@ -269,26 +313,44 @@ def history_page(db, chat_id, *, before="", query="", size=40):
         words = list(dict.fromkeys(terms(query)))
         if not words:
             return {"messages": [], "next": None}
-        source = "terms JOIN messages m ON terms.rowid=m.rowid"
-        filters += " AND terms MATCH ?"
-        args.append(" OR ".join(f'"{word}"' for word in words))
+        match = " OR ".join(f'"{word}"' for word in words)
+        filters += " AND (m.rowid IN (SELECT rowid FROM terms WHERE terms MATCH ?)"
+        args.append(match)
+        if documents_available(db):
+            filters += """ OR m.id IN (SELECT l.id FROM document_terms
+                          JOIN document_parts p ON p.part=document_terms.rowid
+                          JOIN document_links l USING(digest) WHERE document_terms MATCH ?)"""
+            args.append(match)
+        filters += ")"
     rows = db.execute(
         f"SELECT m.* FROM {source} WHERE {filters} ORDER BY m.timestamp DESC,m.id DESC LIMIT ?",
         [*args, size + 1],
     ).fetchall()
     phone_owner = export_owner(db, chat_id)
-    return {"messages": [cite(db, row, full=True, phone_owner=phone_owner) for row in rows[:size]],
+    if query and rows and documents_available(db):
+        hits = document_hits(db, match, "m.id IN (SELECT value FROM json_each(?))",
+                             [json.dumps([row["id"] for row in rows[:size]])], size)
+    return {"messages": [cite(db, row, full=True, phone_owner=phone_owner,
+                              passage=passage_at(db, hits.get(row["id"]))) for row in rows[:size]],
             "next": rows[size - 1]["id"] if len(rows) > size else None}
 
 
 def coverage(db):
+    counts = defaultdict(dict)
+    if documents_available(db):
+        for row in db.execute("""SELECT m.chat_id,d.status,count(DISTINCT d.digest) AS n
+                                 FROM document_links l JOIN messages m USING(id)
+                                 JOIN documents d USING(digest)
+                                 WHERE m.active=1 AND m.deleted=0 GROUP BY m.chat_id,d.status"""):
+            counts[row["chat_id"]][row["status"]] = row["n"]
     return {
         "snapshot_at": get_meta(db, "sync_at"),
         "source_sync_ok": get_meta(db, "source_sync_ok"),
         "requested_from": get_meta(db, "requested_from"),
         "history_limit": "Only messages present in the WhatsApp export. Missing records do not prove absence.",
-        "chats": [dict(row) for row in db.execute("""
-            SELECT json_extract(record, '$.chat') AS chat, MIN(timestamp) AS first_message_at,
+        "chats": [{key: value for key, value in dict(row).items() if key != "chat_id"}
+                  | {"documents": counts[row["chat_id"]]} for row in db.execute("""
+            SELECT chat_id, json_extract(record, '$.chat') AS chat, MIN(timestamp) AS first_message_at,
                    MAX(timestamp) AS last_message_at, COUNT(*) AS messages
             FROM messages WHERE active=1 AND deleted=0 GROUP BY chat_id
             ORDER BY chat LIMIT 100

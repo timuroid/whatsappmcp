@@ -80,26 +80,26 @@ def preview_mime(path, declared):
     return None
 
 
-def office_xml(bundle, filename):
+def office_xml(bundle, filename, limit=MAX_OFFICE_XML):
     info = bundle.getinfo(filename)
-    if info.file_size > MAX_OFFICE_XML:
+    if info.file_size > limit:
         raise ValueError("A document XML part exceeds the extraction limit")
     return ElementTree.fromstring(bundle.read(info))
 
 
-def docx_lines(bundle):
-    document = office_xml(bundle, "word/document.xml")
+def docx_lines(bundle, limit=MAX_OFFICE_XML):
+    document = office_xml(bundle, "word/document.xml", limit)
     for paragraph in document.iter(WORD + "p"):
         yield "".join(fragment.text or "" for fragment in paragraph.iter(WORD + "t"))
 
 
-def xlsx_lines(bundle):
+def xlsx_lines(bundle, limit=MAX_OFFICE_XML):
     workbook = office_xml(bundle, "xl/workbook.xml")
     relations = office_xml(bundle, "xl/_rels/workbook.xml.rels")
     targets = {item.get("Id"): item.get("Target", "") for item in relations}
     shared = []
     if "xl/sharedStrings.xml" in bundle.NameToInfo:
-        strings = office_xml(bundle, "xl/sharedStrings.xml")
+        strings = office_xml(bundle, "xl/sharedStrings.xml", limit)
         shared = ["".join(fragment.text or "" for fragment in item.iter(SHEET + "t"))
                   for item in strings.iter(SHEET + "si")]
     for sheet in workbook.iter(SHEET + "sheet"):
@@ -108,7 +108,7 @@ def xlsx_lines(bundle):
         if not path.startswith("xl/worksheets/") or path not in bundle.NameToInfo:
             continue
         yield "Sheet: " + sheet.get("name", "")
-        for row in office_xml(bundle, path).iter(SHEET + "row"):
+        for row in office_xml(bundle, path, limit).iter(SHEET + "row"):
             for cell in row.iter(SHEET + "c"):
                 value = cell.findtext(SHEET + "v") or ""
                 if cell.get("t") == "s" and value.isascii() and value.isdigit():

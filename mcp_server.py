@@ -16,6 +16,8 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from archive import STATE, account_state, attachment_blob, database
 from attachment_formats import MAX_IMAGE_BYTES, detect_mime, document_text, image_mime_type
+from document_index import indexed_text
+from document_reader import MAX_CHARS
 from plugin_access import AccessStore, OwnerOAuth, SCOPE, mcp_origin
 from retrieval import configured_embedder, context, coverage, lookup, message_at, message_location
 from ui_assets import asset
@@ -33,7 +35,9 @@ app = FastMCP(
         "Quote only relevant text. Use the chat, exact timestamp and author to call get_context "
         "when you need to clarify a reply. Use get_image to inspect an image the user asks "
         "about, using the exact source details and filename from search or context. "
-        "Use get_document to read the text of a selected PDF, DOCX, XLSX or TXT attachment. "
+        "Search for topics inside reports with search_messages. Read document_excerpt and page on "
+        "the matching attachment. For more text, use get_document with document_offset as offset. "
+        "For a whole report, start at 0 and follow next_offset until null. Cite filename and page if useful. "
         "Keep technical IDs and separate source lists out of "
         "the answer, including IDs from earlier messages. "
         "Mention gaps in archive coverage only when they affect the answer."
@@ -76,7 +80,10 @@ def add_archive_tools(server, archive_for_request):
         query: str, chat: str | None = None, after: str | None = None,
         before: str | None = None, limit: int = 8,
     ) -> dict[str, Any]:
-        """Find relevant messages in the signed-in account's WhatsApp archive.
+        """Search messages and the contents of reports and attachments in this WhatsApp archive.
+
+        Search by the decision, topic or participant, even if the filename is unknown.
+        A matching file includes document_excerpt, document_offset and a page number for PDFs.
 
         Use a short topical query. Filter by chat name substring and ISO timestamps
         with time zones when useful; after is inclusive and before is exclusive.
@@ -116,14 +123,24 @@ def add_archive_tools(server, archive_for_request):
         ])
 
     @server.tool(annotations=READ_ONLY)
-    def get_document(chat: str, timestamp: str, filename: str, author: str | None = None) -> dict[str, Any]:
-        """Read text from one saved PDF, DOCX, XLSX or UTF-8 TXT attachment.
+    def get_document(chat: str, timestamp: str, filename: str, author: str | None = None,
+                     offset: int = 0) -> dict[str, Any]:
+        """Read an indexed PDF, Office or text file in sections of up to 12,000 characters.
 
-        Copy its exact chat, ISO timestamp, filename and known author from search or context.
-        Use this for questions about the selected document's contents. The excerpt may be
-        truncated. An image-only PDF has no readable text without OCR.
+        Copy the chat, ISO timestamp, filename and known author from a search result.
+        Start at its document_offset for a specific passage or 0 for the beginning.
+        Continue using next_offset when present. A partial index can omit pages or text.
         """
-        source, item, path = stored_attachment(archive_for_request(), chat, timestamp, filename, author)
+        if not 0 <= offset <= MAX_CHARS:
+            raise ValueError("Invalid character offset")
+        state = archive_for_request()
+        source, item, path = stored_attachment(state, chat, timestamp, filename, author)
+        with database(state) as db:
+            cached = indexed_text(db, item["digest"], offset)
+        if cached is not None:
+            return {**source, **cached}
+        if offset:
+            raise ValueError("Document indexing has not finished yet")
         try:
             mime = detect_mime(path, item.get("mime"))
             text, truncated = document_text(path, mime)
@@ -154,7 +171,7 @@ def add_archive_tools(server, archive_for_request):
 
     @server.tool(annotations=READ_ONLY)
     def archive_status() -> dict[str, Any]:
-        """Check the snapshot time and the observed date range of up to 100 searchable chats."""
+        """Check dates and document indexing counts (indexed, pending, partial or failed) by chat."""
         state = archive_for_request()
         if not (state / "archive.sqlite3").exists():
             return {"snapshot_at": None, "chats": []}

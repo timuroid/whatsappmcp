@@ -8,6 +8,10 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 WORKDIR /app
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus antiword catdoc \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY . .
 
 RUN uv sync --locked --python 3.12 --extra openai-embeddings
