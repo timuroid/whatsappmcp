@@ -162,6 +162,44 @@ class DocumentSearchTest(unittest.TestCase):
         with database(self.state) as db:
             self.assertFalse(lookup(db, "confidential")["matches"])
 
+    def test_ocr_checkpoint_keeps_page_numbers_and_offsets_across_restarts(self):
+        self.upload("scan.pdf", b"fixture")
+        batches = [{"status": "pending_ocr"},
+                   {"pages": ["Первый лист", "", "Чертёж"], "more": True, "ocr_pages": 2, "status": "indexed"},
+                   {"pages": ["Финальная резолюция"], "status": "indexed", "ocr_pages": 1}]
+        with patch("document_index.extract_document", side_effect=batches) as read:
+            self.assertTrue(index_document(self.state))
+            self.assertTrue(index_document(self.state))
+            with database(self.state) as db:
+                hit, = lookup(db, "Чертёж")["matches"]
+                self.assertEqual(hit["attachments"][0]["page"], 3)
+                self.assertEqual(hit["attachments"][0]["index_status"], "pending_ocr")
+            self.assertTrue(index_document(self.state))
+            self.assertEqual(read.call_args.kwargs["page_start"], 3)
+            self.assertFalse(index_document(self.state))
+        with database(self.state) as db:
+            hit, = lookup(db, "резолюция")["matches"]
+            item, = hit["attachments"]
+            self.assertEqual(item["page"], 4)
+            digest = db.execute("SELECT digest FROM documents").fetchone()[0]
+            text = indexed_text(db, digest, item["document_offset"])
+            self.assertEqual(text["text"], "Финальная резолюция")
+            self.assertEqual(text["ocr_pages"], 3)
+            self.assertFalse(text["truncated"])
+
+    def test_pdf_inside_zip_attachment(self):
+        out = io.BytesIO()
+        with ZipFile(out, "w") as archive:
+            archive.writestr("../notes.pdf", report())
+            archive.writestr("ignore.bin", b"nothing")
+        self.upload("docs.zip", out.getvalue())
+        self.assertTrue(index_document(self.state))
+        with database(self.state) as db:
+            hit, = lookup(db,"Zircongate")["matches"]
+            self.assertIn("notes.pdf · стр. 32", hit["attachments"][0]["document_excerpt"])
+            self.assertEqual(hit["attachments"][0]["index_status"], "partial")
+        self.assertFalse((self.state.parent / "notes.pdf").exists())
+
     def test_bad_file_does_not_block_others_and_office(self):
         self.upload("broken.pdf", b"bad")
         out = io.BytesIO()

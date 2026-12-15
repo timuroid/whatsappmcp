@@ -21,6 +21,7 @@ EXTRA_TYPES = {DOC, XLS, PPTX} | PLAIN
 MAX_BYTES = 512 * 1024**2
 MAX_CHARS = 2_000_000
 MAX_PAGES = 2_000
+OCR_BATCH = 8
 MAX_XML = 32 * 1024**2
 DRAWING = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 
@@ -30,7 +31,7 @@ def parser_env():
             "OMP_THREAD_LIMIT": "1", "LANG": "C.UTF-8"}
 
 
-def extract_document(path, mime, *, defer_ocr=False):
+def extract_document(path, mime, *, defer_ocr=False, page_start=0):
     if path is None:
         return {"status": "missing"}
     try:
@@ -50,7 +51,7 @@ def extract_document(path, mime, *, defer_ocr=False):
                     return {"status": "pending_ocr"}
                 return collect_pages(pages, {"status": "indexed", "mime": PDF, "pages": []})
             child = subprocess.run(
-                [sys.executable, "-B", str(Path(__file__).resolve()), mime or ""],
+                [sys.executable, "-B", str(Path(__file__).resolve()), mime or "", str(page_start)],
                 stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 env=parser_env(),
                 timeout=300, check=True,
@@ -71,8 +72,9 @@ def convert(args, source=None, timeout=40, **options):
         return output.read(32 * 1024**2)
 
 
-def pdf_command():
-    return ["pdftotext", "-q", "-enc", "UTF-8", "-l", str(MAX_PAGES + 1), "-", "-"]
+def pdf_command(page_start=0):
+    return ["pdftotext", "-q", "-enc", "UTF-8", "-f", str(page_start + 1),
+            "-l", str(MAX_PAGES + 1), "-", "-"]
 
 
 def split_pages(data):
@@ -82,37 +84,83 @@ def split_pages(data):
     return pages
 
 
-def pdf_pages(source, result):
+def recognize_page(source, number):
+    source.seek(0)
+    raster = convert(["pdftoppm", "-q", "-gray", "-scale-to", "2100", "-singlefile",
+                      "-f", str(number), "-l", str(number), "-"], source, timeout=15)
+    with tempfile.TemporaryFile() as image:
+        image.write(raster)
+        command = ["tesseract", "stdin", "stdout", "-l", "rus+eng"]
+        image.seek(0)
+        text = convert(command, image, timeout=25).decode().strip()
+        if not text:
+            image.seek(0)
+            sparse = convert([*command, "--psm", "11"], image, timeout=25).decode().strip()
+            if re.search(r"[а-яА-ЯёЁa-zA-Z]{3,}|[0-9]{4,}", sparse):
+                text = sparse
+        return text
+
+
+def pdf_pages(source, result, page_start=0):
     if shutil.which("pdftotext"):
-        pages = split_pages(convert(pdf_command(), source))
+        pages = split_pages(convert(pdf_command(page_start), source))
     else:
         # Portable fallback for installations without Poppler.
         from pypdf import PdfReader, apply_configuration
         from itertools import islice
 
         with apply_configuration(zlib_maximum_output_length=MAX_XML, page_tree_maximum_entries=MAX_PAGES + 1):
-            pages = [page.extract_text() for page in islice(PdfReader(source).pages, MAX_PAGES + 1)]
-    until = time.monotonic() + 225
-    for number, page in enumerate(pages, 1):
+            pages = [page.extract_text() for page in islice(PdfReader(source).pages, page_start, MAX_PAGES + 1)]
+    until = time.monotonic() + 150
+    attempted = 0
+    for number, page in enumerate(pages, page_start + 1):
+        if number > MAX_PAGES:
+            result["status"] = "partial"
+            break
         # A scan may have only a page number in its text layer.
-        if len(page.strip()) < 12 and number <= MAX_PAGES:
+        if len(page.strip()) < 12:
+            if attempted >= OCR_BATCH or time.monotonic() > until:
+                result["more"] = True
+                break
+            attempted += 1
             try:
-                if time.monotonic() > until:
-                    raise TimeoutError
-                source.seek(0)
-                data = convert(["pdftoppm", "-q", "-gray", "-scale-to", "2100", "-singlefile",
-                                "-f", str(number), "-l", str(number), "-"], source, timeout=12)
-                with tempfile.TemporaryFile() as image:
-                    image.write(data)
-                    image.seek(0)
-                    ocr = convert(["tesseract", "stdin", "stdout", "-l", "rus+eng"], image, 15).decode()
-                if len(ocr.strip()) > len(page.strip()):
+                ocr = recognize_page(source, number)
+                if len(ocr) > len(page.strip()):
                     page = ocr
                     result["ocr_pages"] += 1
             except (OSError, subprocess.SubprocessError, UnicodeError):
                 if not page.strip() or page.strip().isdigit():
                     result["status"] = "partial"
         yield page
+
+
+def archived_pdfs(bundle, result):
+    # One level only. Never unpack arbitrary paths or recurse into other archives.
+    members = [entry for entry in bundle.infolist() if not entry.is_dir()]
+    pdfs = [entry for entry in members if entry.filename.lower().endswith(".pdf")]
+    if not pdfs:
+        result["status"] = "unsupported"
+        return
+    if len(pdfs) < len(members) or len(pdfs) > 20:
+        result["status"] = "partial"
+    for entry in pdfs[:20]:
+        if entry.file_size > MAX_XML:
+            result["status"] = "partial"
+            continue
+        name = Path(entry.filename).name[:200]
+        child = {"status": "indexed", "ocr_pages": 0}
+        try:
+            with bundle.open(entry) as src, tempfile.TemporaryFile() as temp:
+                shutil.copyfileobj(src, temp)
+                temp.seek(0)
+                for page, text in enumerate(pdf_pages(temp, child), 1):
+                    if text.strip():
+                        yield f"{name} · стр. {page}\n{text.strip()}"
+            if child["status"] != "indexed" or child.get("more"):
+                result["status"] = "partial"
+            result["ocr_pages"] += child["ocr_pages"]
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
+            result["status"] = "partial"
 
 
 def office_pages(source, result):
@@ -132,15 +180,15 @@ def office_pages(source, result):
             for _, name in slides:
                 yield "\n".join(t.text or "" for t in office_xml(bundle, name, MAX_XML).iter(DRAWING + "t"))
         else:
-            result["status"] = "unsupported"
+            yield from archived_pdfs(bundle, result)
 
 
-def read_pages(source, mime, result):
+def read_pages(source, mime, result, page_start):
     prefix = source.read(1024)
     source.seek(0)
-    if b"%PDF-" in prefix or mime == PDF:
+    if mime == PDF or (not prefix.startswith(b"PK") and b"%PDF-" in prefix):
         result["mime"] = PDF
-        yield from pdf_pages(source, result)
+        yield from pdf_pages(source, result, page_start)
     elif prefix.startswith(b"PK\x03\x04"):
         yield from office_pages(source, result)
     elif mime == DOC:
@@ -158,9 +206,9 @@ def read_pages(source, mime, result):
         result["status"] = "unsupported"
 
 
-def read_document(source, mime):
+def read_document(source, mime, page_start=0):
     result = {"status": "indexed", "mime": mime, "pages": [], "ocr_pages": 0}
-    return collect_pages(read_pages(source, mime, result), result)
+    return collect_pages(read_pages(source, mime, result, page_start), result)
 
 
 def collect_pages(pages, result):
@@ -175,8 +223,7 @@ def collect_pages(pages, result):
             result["status"] = "partial"
             break
         left -= len(text) + 2
-    if not any(result["pages"]):
-        result["pages"] = []
+    if not any(result["pages"]) and not result.get("more"):
         if result["status"] in ("partial", "indexed"):
             result["status"] = "no_text"
     return result
@@ -195,4 +242,4 @@ if __name__ == "__main__":
         resource.setrlimit(resource.RLIMIT_FSIZE, (32 * 1024**2, 32 * 1024**2))
         resource.setrlimit(resource.RLIMIT_CPU, (60, 60))
         os.nice(10)
-    json.dump(read_document(sys.stdin.buffer.raw, sys.argv[1]), sys.stdout, ensure_ascii=False)
+    json.dump(read_document(sys.stdin.buffer.raw, sys.argv[1], int(sys.argv[2])), sys.stdout, ensure_ascii=False)

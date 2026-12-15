@@ -5,7 +5,7 @@ import mimetypes
 import re
 
 from attachment_formats import DOCUMENT_TYPES, MAX_DOCUMENT_CHARS
-from document_reader import EXTRA_TYPES, extract_document
+from document_reader import EXTRA_TYPES, MAX_CHARS, extract_document
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -108,29 +108,53 @@ def index_document(state):
         with database(state, writable=True):
             pass
     with database(state) as db:
-        row = db.execute(f"""SELECT digest,mime,status FROM documents d
-                             WHERE status IN ('pending','pending_ocr') AND {ACTIVE}
+        row = db.execute(f"""SELECT digest,mime,status,pages,length(text) AS chars FROM documents d
+                             WHERE status IN ('pending','pending_ocr','pending_ocr_partial') AND {ACTIVE}
                              ORDER BY status,size LIMIT 1""").fetchone()
     if not row:
         return 0
     checksum = row["digest"]
     path = attachment_blob(state, {"digest": checksum, "status": "downloaded"})
     # No SQLite transaction or archive import lock while a parser is running.
-    result = extract_document(path, row["mime"], defer_ocr=row["status"] == "pending")
+    result = extract_document(path, row["mime"], defer_ocr=row["status"] == "pending", page_start=row["pages"])
     pages = result.get("pages", [])
+    prefix = "\n\n" if row["pages"] and pages else ""
+    start_at = row["chars"] + len(prefix)
+    status = result["status"]
+    if status == "no_text" and row["pages"]:
+        status = "indexed"
+    if row["status"] == "pending_ocr_partial" or (row["pages"] and status not in ("indexed", "partial")):
+        status = "partial"
+    if result.get("more"):
+        status = "pending_ocr_partial" if status == "partial" else "pending_ocr"
+    # Preserve page numbers, including blank pages. The character budget applies to
+    # the whole report, not each OCR batch independently.
+    left = MAX_CHARS - start_at
+    if sum(len(page) + 2 for page in pages) - 2 > left:
+        status = "partial"
+        for index, page in enumerate(pages):
+            if len(page) > left:
+                pages = pages[:index] + ([page[:left]] if left > 0 else [])
+                break
+            left -= len(page) + 2
+    new_text = (prefix + "\n\n".join(pages)) if pages else ""
     with database(state, writable=True) as db:
         db.execute("BEGIN IMMEDIATE")
-        changed = db.execute(f"""UPDATE documents AS d SET status=?,mime=?,text=?,pages=?,ocr_pages=?
-                                 WHERE digest=? AND status=? AND {ACTIVE}""",
-                             (result["status"], result.get("mime") or row["mime"], "\n\n".join(pages),
-                              len(pages), result.get("ocr_pages", 0), checksum, row["status"]))
+        changed = db.execute(f"""UPDATE documents AS d
+                                 SET status=?,mime=?,text=text||?,pages=pages+?,ocr_pages=ocr_pages+?
+                                 WHERE digest=? AND status=? AND pages=? AND {ACTIVE}""",
+                             (status, result.get("mime") or row["mime"], new_text, len(pages),
+                              result.get("ocr_pages", 0), checksum, row["status"], row["pages"]))
         if not changed.rowcount:
             return 0
+        if status in ("indexed", "no_text") and not any(pages):
+            db.execute("""UPDATE documents SET status='no_text', text=''
+                          WHERE digest=? AND trim(text, char(10))=''""", (checksum,))
         model = get_meta(db, "model")
         options = {"size": 380, "overlap": 60} if model and not model.startswith("openai:") else {}
         for start, page, body in passages(pages, **options):
             part = db.execute("INSERT INTO document_parts(digest,start,page) VALUES(?,?,?)",
-                              (checksum, start, page)).lastrowid
+                              (checksum, start_at + start, row["pages"] + page)).lastrowid
             db.execute("INSERT INTO document_terms(rowid,body) VALUES(?,?)", (part, body))
     return 1
 
@@ -166,7 +190,7 @@ def indexed_text(db, checksum, offset):
     row = db.execute("""SELECT mime,status,substr(text,?,?) AS excerpt,length(text) AS chars,
                                pages,ocr_pages FROM documents WHERE digest=?""",
                      (offset + 1, MAX_DOCUMENT_CHARS, checksum)).fetchone()
-    if not row or row["status"] in ("pending", "pending_ocr"):
+    if not row or (row["status"].startswith("pending") and not row["chars"]):
         return None
     if not row["chars"]:
         raise ValueError(f"No readable text in this document ({row['status']})")
@@ -175,5 +199,5 @@ def indexed_text(db, checksum, offset):
     end = offset + len(row["excerpt"])
     return {"text": row["excerpt"], "mime": row["mime"], "offset": offset,
             "next_offset": end if end < row["chars"] else None,
-            "truncated": end < row["chars"] or row["status"] == "partial",
+            "truncated": end < row["chars"] or row["status"] != "indexed",
             "index_status": row["status"], "pages": row["pages"], "ocr_pages": row["ocr_pages"]}
