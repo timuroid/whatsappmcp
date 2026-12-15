@@ -79,6 +79,8 @@ class DocumentSearchTest(unittest.TestCase):
             self.assertFalse(lookup(db, "Zircongate", before="2026-12-15T00:00:00Z")["matches"])
             self.assertTrue(lookup(db, "Отчёт")["matches"])
             self.assertTrue(lookup(db, "report")["matches"])
+            self.assertFalse(lookup(db, "report", documents_only=True)["matches"])
+            self.assertFalse(lookup(db, "Отчёт", documents_only=True)["matches"])
             checksum = db.execute("SELECT digest FROM documents").fetchone()[0]
             text = indexed_text(db, checksum, 0)
             self.assertEqual(text["next_offset"], 12000)
@@ -92,7 +94,7 @@ class DocumentSearchTest(unittest.TestCase):
         server = FastMCP("fixture")
         add_archive_tools(server, lambda: self.state)
         with patch("mcp_server.configured_embedder", return_value=None):
-            _, result = await server.call_tool("search_messages", {"query": "Zircongate"})
+            _, result = await server.call_tool("search_messages", {"query": "Zircongate", "documents_only": True})
         self.assertNotIn(checksum, json.dumps(result))
         hit, = result["matches"]
         entry, = hit["attachments"]
@@ -120,7 +122,7 @@ class DocumentSearchTest(unittest.TestCase):
         self.assertEqual(index_document_vectors(self.state, model), 32)
         self.assertFalse(index_document_vectors(self.state, model))
         with database(self.state) as db:
-            hit, = lookup(db, "закрываем", embedder=model)["matches"]
+            hit, = lookup(db, "закрываем", embedder=model, documents_only=True)["matches"]
             self.assertIn("Zircongate", hit["attachments"][0]["document_excerpt"])
         model.identity = "openai:other"
         rebuild_embedding_index(self.state, model)

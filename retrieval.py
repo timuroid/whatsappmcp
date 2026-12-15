@@ -168,16 +168,19 @@ def document_hits(db, match, where, args, size):
     return hits
 
 
-def vector_hits(db, query, embedder, where, args, size):
+def vector_hits(db, query, embedder, where, args, size, *, documents_only=False):
     import numpy as np
 
-    sql = "SELECT m.id,v.embedding,NULL AS part FROM vectors v JOIN messages m USING(id) WHERE " + where
+    sources = []
+    if not documents_only:
+        sources.append("SELECT m.id,v.embedding,NULL AS part FROM vectors v JOIN messages m USING(id) WHERE " + where)
     if documents_available(db):
-        sql += """ UNION ALL SELECT m.id,p.embedding,p.part FROM document_parts p
-                   JOIN document_links l ON l.digest=p.digest JOIN messages m ON m.id=l.id
-                   WHERE p.embedding IS NOT NULL AND """ + where
-        args = [*args, *args]
-    rows = db.execute(sql, args)
+        sources.append("""SELECT m.id,p.embedding,p.part FROM document_parts p
+                          JOIN document_links l ON l.digest=p.digest JOIN messages m ON m.id=l.id
+                          WHERE p.embedding IS NOT NULL AND """ + where)
+    if not sources:
+        return None
+    rows = db.execute(" UNION ALL ".join(sources), args * len(sources))
     batch = rows.fetchmany(512)
     if not batch:
         return None
@@ -193,7 +196,7 @@ def vector_hits(db, query, embedder, where, args, size):
     return {mid: best[mid][1] for mid in sorted(best, key=lambda mid: (-best[mid][0], mid))[:size]}
 
 
-def lookup(db, query, *, chat=None, after=None, before=None, limit=8, embedder=None):
+def lookup(db, query, *, chat=None, after=None, before=None, limit=8, embedder=None, documents_only=False):
     query = query.strip()
     if not query or len(query) > 900 or not 1 <= limit <= 15:
         raise ValueError("Expected a query of 1–900 characters and a limit of 1–15")
@@ -209,19 +212,20 @@ def lookup(db, query, *, chat=None, after=None, before=None, limit=8, embedder=N
     pool = limit * 4
     if words:
         match = " OR ".join(f'"{word}"' for word in words)
-        rows = db.execute(
-            "SELECT m.id FROM terms JOIN messages m ON terms.rowid=m.rowid "
-            "WHERE terms MATCH ? AND " + where + " ORDER BY bm25(terms), m.id LIMIT ?",
-            [match, *args, pool],
-        )
-        candidates.append([row["id"] for row in rows])
+        if not documents_only:
+            rows = db.execute(
+                "SELECT m.id FROM terms JOIN messages m ON terms.rowid=m.rowid "
+                "WHERE terms MATCH ? AND " + where + " ORDER BY bm25(terms), m.id LIMIT ?",
+                [match, *args, pool],
+            )
+            candidates.append([row["id"] for row in rows])
         if documents_available(db):
             passages = document_hits(db, match, where, args, pool)
             candidates.append(list(passages))
     semantic = None
     if model and embedder:
         try:
-            semantic = vector_hits(db, query, embedder, where, args, pool)
+            semantic = vector_hits(db, query, embedder, where, args, pool, documents_only=documents_only)
         except EmbeddingUnavailable:
             pass
         if semantic is not None:

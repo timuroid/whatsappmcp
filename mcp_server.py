@@ -35,7 +35,8 @@ app = FastMCP(
         "Quote only relevant text. Use the chat, exact timestamp and author to call get_context "
         "when you need to clarify a reply. Use get_image to inspect an image the user asks "
         "about, using the exact source details and filename from search or context. "
-        "Search for topics inside reports with search_messages. Read document_excerpt and page on "
+        "Use search_messages with documents_only=true when asked to search inside reports or files. "
+        "Read document_excerpt and page on "
         "the matching attachment. For more text, use get_document with document_offset as offset. "
         "For a whole report, start at 0 and follow next_offset until null. Cite filename and page if useful. "
         "Keep technical IDs and separate source lists out of "
@@ -78,11 +79,12 @@ def add_archive_tools(server, archive_for_request):
     @server.tool(annotations=READ_ONLY)
     def search_messages(
         query: str, chat: str | None = None, after: str | None = None,
-        before: str | None = None, limit: int = 8,
+        before: str | None = None, limit: int = 8, documents_only: bool = False,
     ) -> dict[str, Any]:
         """Search messages and the contents of reports and attachments in this WhatsApp archive.
 
         Search by the decision, topic or participant, even if the filename is unknown.
+        For meeting reports and searches inside files use documents_only=true to skip chat text.
         A matching file includes document_excerpt, document_offset and a page number for PDFs.
 
         Use a short topical query. Filter by chat name substring and ISO timestamps
@@ -96,7 +98,7 @@ def add_archive_tools(server, archive_for_request):
             return {"mode": "keyword", "snapshot_at": None, "matches": []}
         with database(state) as db:
             result = lookup(db, query, chat=chat, after=after, before=before, limit=limit,
-                            embedder=configured_embedder())
+                            embedder=configured_embedder(), documents_only=documents_only)
             result["matches"] = [public_message(db, message) for message in result["matches"]]
             return result
 
@@ -129,7 +131,7 @@ def add_archive_tools(server, archive_for_request):
 
         Copy the chat, ISO timestamp, filename and known author from a search result.
         Start at its document_offset for a specific passage or 0 for the beginning.
-        Continue using next_offset when present. A partial index can omit pages or text.
+        Continue using next_offset when present. A partial or pending index may omit pages or text.
         """
         if not 0 <= offset <= MAX_CHARS:
             raise ValueError("Invalid character offset")
