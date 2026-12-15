@@ -123,9 +123,40 @@ function setOptions(select, label, items, value) {
   select.value = items.some((item) => item.chat_id === value) ? value : "";
 }
 
+function paintIndexChip(chip, indexing) {
+  chip.hidden = !indexing;
+  chip.textContent = indexing?.label || "";
+  chip.dataset.state = indexing?.state || "";
+}
+
+function paintMemberImport(notice, indexing) {
+  notice.dataset.indexState = indexing?.state || "";
+  notice.classList.toggle("success", indexing?.state === "ready");
+  setText(notice.id, ["Чат добавлен.", indexing && indexing.label + ".", indexing?.detail].filter(Boolean).join(" "));
+  notice.hidden = false;
+}
+
+function refreshImportNotice(chats) {
+  const notice = byId(isAdmin ? "import-index-status" : "member-notice");
+  const indexing = notice?.dataset.chatId &&
+    chats.find((chat) => chat.chat_id === notice.dataset.chatId)?.indexing;
+  if (!indexing) return;
+  if (isAdmin) {
+    notice.dataset.indexState = indexing.state;
+    notice.classList.toggle("success", indexing.state === "ready");
+    for (const [selector, value] of [["[data-index-label]", indexing.label + "."], ["[data-index-detail]", indexing.detail]]) {
+      const field = notice.querySelector(selector);
+      if (field.textContent !== value) field.textContent = value;
+    }
+  } else {
+    paintMemberImport(notice, indexing);
+  }
+}
+
 async function loadArchive() {
   const { chats } = await api("admin/archive");
   loadedAt = Date.now();
+  refreshImportNotice(chats);
   const key = JSON.stringify(chats);
   if (archiveKey === key) return;
   archiveKey = key;
@@ -139,6 +170,12 @@ async function loadArchive() {
         (chat.unavailable ? " · недоступно " + number.format(chat.unavailable) : "")));
     if (chat.imported_through)
       row.append(node("small", "Из файла по " + date.format(new Date(chat.imported_through)) + "."));
+    if (chat.indexing) {
+      const chip = node("span", "");
+      chip.className = "chip archive-chip chat-index-chip";
+      paintIndexChip(chip, chat.indexing);
+      row.append(chip);
+    }
     if (chat.shared_group) row.append(node("small", "Общая группа"));
     if (syncLabels[chat.sync_status]) {
       const badge = node("span", syncLabels[chat.sync_status]);
@@ -543,6 +580,8 @@ function followMemberMatch(chats) {
 
 async function loadMemberChats() {
   const { chats } = await api("archive");
+  loadedAt = Date.now();
+  refreshImportNotice(chats);
   followMemberMatch(chats);
   const key = JSON.stringify(chats);
   if (archiveKey === key) return;
@@ -558,6 +597,7 @@ async function loadMemberChats() {
     link.href = "#chat=" + encodeURIComponent(chat.chat_id);
     row.querySelector("[data-chat-name]").textContent = chat.name;
     row.querySelector("[data-chat-meta]").textContent = memberMeta(chat);
+    paintIndexChip(row.querySelector("[data-chat-index]"), chat.indexing);
     const sync = row.querySelector("[data-chat-sync]");
     sync.textContent = memberSyncLabels[chat.sync_status] || "";
     sync.hidden = !sync.textContent;
@@ -591,6 +631,10 @@ function showMemberChat(row) {
   memberChat = row;
   setText("history-title", row.querySelector("[data-chat-name]").textContent);
   setText("conversation-meta", row.querySelector("[data-chat-meta]").textContent);
+  const index = row.querySelector("[data-chat-index]");
+  paintIndexChip(byId("conversation-index"), index.hidden ? null : {
+    state: index.dataset.state, label: index.textContent,
+  });
 }
 
 const deleteChatDialog = byId("delete-chat-dialog");
@@ -634,6 +678,9 @@ byId("delete-chat-form").addEventListener("submit", async (event) => {
     }
     if (!isAdmin) refreshMemberSource(true);
     const notice = isAdmin ? "archive-delete-notice" : "member-notice";
+    delete byId(notice).dataset.chatId;
+    delete byId(notice).dataset.indexState;
+    byId(notice).classList.add("success");
     setText(notice, result.pending_files ? "Чат удалён. Очистка файлов продолжится автоматически." : "Чат удалён из архива.");
     byId(notice).hidden = false;
   } catch (error) {
@@ -1550,8 +1597,9 @@ async function importMemberChat() {
     selectFile();
     uploadRequested = false;
     watchMatchTarget = result.sync_status === "waiting" ? result.chat_id : "";
-    byId("member-notice").hidden = false;
-    setText("member-notice", "Архив добавлен.");
+    const notice = byId("member-notice");
+    notice.dataset.chatId = result.chat_id;
+    paintMemberImport(notice, result.indexing);
     try {
       await loadMemberChats();
     } catch {
@@ -1703,3 +1751,19 @@ else {
   window.setInterval(() => refreshMemberSource(), 2500);
   window.setInterval(() => loadMemberChats().catch(() => {}), 60000);
 }
+
+// Archive indexing runs independently of the WhatsApp connection.
+let refreshingIndex = false;
+window.setInterval(async () => {
+  if (refreshingIndex || document.hidden || Date.now() - loadedAt < 3500) return;
+  if (!archive.some((chat) => chat.indexing?.state === "indexing") &&
+      !document.querySelector('[data-index-state="indexing"], [data-chat-index][data-state="indexing"]')) return;
+  refreshingIndex = true;
+  try {
+    await (isAdmin ? loadArchive() : loadMemberChats());
+  } catch {
+    // Keep the last known status and retry on the next poll.
+  } finally {
+    refreshingIndex = false;
+  }
+}, 4000);

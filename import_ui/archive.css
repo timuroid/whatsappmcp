@@ -69,6 +69,9 @@ a { color: var(--action); text-underline-offset: .16em; }
 .chip::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: currentColor; flex: 0 0 auto; }
 .chip[data-state=online] { color: var(--ok); }
 .chip[data-state=warning] { color: var(--warn); }
+.chat-index-chip[data-state=ready] { color: var(--ok); }
+.chat-index-chip:is([data-state=indexing], [data-state=partial]) { color: var(--warn); }
+.chat-index-chip { justify-self: start; max-width: 100%; }
 .frame { min-width: 0; }
 .topbar { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 0 24px; background: var(--rail); border-bottom: 1px solid var(--line); }
 .breadcrumbs { display: flex; align-items: center; flex-wrap: wrap; column-gap: 9px; flex: 1; min-width: 0; color: var(--muted); font-size: .91rem; }

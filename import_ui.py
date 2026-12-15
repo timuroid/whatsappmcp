@@ -34,7 +34,7 @@ from archive_hub import (
     AUTO_LINKS, AUTO_MATCHES, MATCH_PENDING, MATCH_REVIEW, POLL_INTERVAL, ArchiveHub, queue_match, read_state,
 )
 from attachment_formats import preview_mime
-from document_index import index_document, index_document_vectors
+from document_index import available as documents_available, index_document, index_document_vectors
 from manual_import import MAX_TEXT, MAX_TEXT_MIB, MAX_UPLOAD, MAX_UPLOAD_GIB, import_file
 from plugin_access import AccessStore, LOCAL_ORIGIN, USER_COOKIE, USER_SESSION_SECONDS, mcp_origin, user_name
 from retrieval import EmbeddingUnavailable, configured_embedder, history_page
@@ -137,6 +137,53 @@ async def lifespan(_app):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def indexing_statuses(db, chat_ids):
+    if not chat_ids:
+        return {}
+    selected = (json.dumps(chat_ids),)
+    message_queue = {row["chat_id"] for row in db.execute("""
+        SELECT DISTINCT m.chat_id FROM pending_vectors v JOIN messages m USING(id)
+        WHERE m.active=1 AND m.deleted=0 AND m.chat_id IN (SELECT value FROM json_each(?))
+    """, selected)}
+    documents = {}
+    if documents_available(db):
+        documents = {row["chat_id"]: row for row in db.execute("""
+            WITH linked AS MATERIALIZED (
+                SELECT DISTINCT m.chat_id,l.digest FROM messages m JOIN document_links l USING(id)
+                WHERE m.active=1 AND m.deleted=0 AND m.chat_id IN (SELECT value FROM json_each(?))
+            )
+            SELECT l.chat_id, COUNT(*) AS total,
+                   SUM(d.status LIKE 'pending%') AS reading,
+                   SUM(d.status NOT LIKE 'pending%' AND d.status <> 'indexed') AS incomplete,
+                   MAX(EXISTS(SELECT 1 FROM document_parts p WHERE p.digest=d.digest
+                              AND p.embedding IS NULL)) AS awaiting_vectors
+            FROM linked l JOIN documents d USING(digest) GROUP BY l.chat_id
+        """, selected)}
+    semantic = bool(get_meta(db, "model"))
+    statuses = {}
+    for chat_id in chat_ids:
+        files = documents.get(chat_id)
+        if files and files["reading"]:
+            statuses[chat_id] = {
+                "state": "indexing", "label": "Идёт индексация",
+                "detail": f"Обрабатываем документы. В очереди {files['reading']} из {files['total']}. "
+                          "Поиск по словам уже доступен.",
+            }
+        elif semantic and (chat_id in message_queue or (files and files["awaiting_vectors"])):
+            statuses[chat_id] = {
+                "state": "indexing", "label": "Идёт индексация",
+                "detail": "Готовим поиск по смыслу. Поиск по словам уже доступен.",
+            }
+        elif files and files["incomplete"]:
+            statuses[chat_id] = {
+                "state": "partial", "label": "Поиск готов с ограничениями",
+                "detail": f"Документов с неполным или недоступным текстом — {files['incomplete']}.",
+            }
+        else:
+            statuses[chat_id] = {"state": "ready", "label": "Поиск готов", "detail": ""}
+    return statuses
+
+
 def chat_list(state=None):
     state = STATE if state is None else state
     if not (state / "archive.sqlite3").exists():
@@ -155,13 +202,14 @@ def chat_list(state=None):
             FROM messages WHERE active=1 AND deleted=0
             GROUP BY chat_id ORDER BY name, chat_id
         """).fetchall()
+        indexing = indexing_statuses(db, [row["chat_id"] for row in rows if row["imported_through"]])
         items = []
         for row in rows:
             link = links.get(row["chat_id"])
             match = matches.get(row["chat_id"])
             update_status = ("review" if link.get("error") else "scheduled" if link["enabled"] else "paused"
                              ) if link else "waiting" if match and match["status"] == "waiting" else "review" if match else None
-            items.append({**dict(row), "sync_status": update_status,
+            items.append({**dict(row), "sync_status": update_status, "indexing": indexing.get(row["chat_id"]),
                           "shared_group": bool(link and link["source"]["kind"] == "group")})
         return items
 
@@ -174,10 +222,12 @@ def member_chats(state):
         matches = get_meta(db, AUTO_MATCHES) or {}
         rows = db.execute("""
             SELECT chat_id, COALESCE(MAX(json_extract(record, '$.chat')), 'Чат без названия') AS name,
-                   COUNT(*) AS count, MIN(timestamp) AS first
+                   COUNT(*) AS count, MIN(timestamp) AS first,
+                   MAX(id IN (SELECT id FROM manual_messages)) AS imported
             FROM messages WHERE active=1 AND deleted=0
             GROUP BY chat_id ORDER BY name, chat_id
-        """)
+        """).fetchall()
+        indexing = indexing_statuses(db, [row["chat_id"] for row in rows if row["imported"]])
         moscow = ZoneInfo("Europe/Moscow")
         chats = []
         for row in rows:
@@ -190,7 +240,8 @@ def member_chats(state):
             else:
                 status = "waiting" if match in MATCH_PENDING else match
             chat = {"chat_id": chat_id, "name": row["name"], "count": row["count"],
-                    "first_year": datetime.fromisoformat(row["first"]).astimezone(moscow).year}
+                    "first_year": datetime.fromisoformat(row["first"]).astimezone(moscow).year,
+                    "indexing": indexing.get(chat_id)}
             if status:
                 chat["sync_status"] = status
             chats.append(chat)
@@ -337,7 +388,9 @@ async def upload(request):
 
     async def respond(*, error=None, result=None, status=200):
         if wants_json:
-            payload = {"error": error} if error else {"chat_id": result["chat_id"], "sync_status": result["sync_status"]}
+            payload = {"error": error} if error else {
+                "chat_id": result["chat_id"], "sync_status": result["sync_status"], "indexing": result["indexing"],
+            }
             return JSONResponse(payload, status_code=status, headers=PRIVATE)
         return await run_in_threadpool(page, error=error, result=result, form=values,
                                        status=status, view="manual", admin=admin, owner=owner)
@@ -356,6 +409,8 @@ async def upload(request):
                 )
             except sqlite3.Error:
                 result["sync_status"] = "review"
+            with database(state) as db:
+                result["indexing"] = indexing_statuses(db, [result["chat_id"]])[result["chat_id"]]
             return result
 
     content_length = request.headers.get("content-length", "")

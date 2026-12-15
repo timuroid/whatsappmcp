@@ -92,6 +92,10 @@
   </div>
 </section>
 {% endmacro %}
+{% macro index_chip(indexing=None) %}
+  <span class="chip chat-index-chip" data-chat-index data-state="{{ indexing.state if indexing else '' }}"{% if not indexing %} hidden{% endif %}>{{ indexing.label if indexing else '' }}</span>
+{% endmacro %}
+
 {% macro import_controls() %}
 <section{% if admin %} class="panel"{% endif %}>
   <div class="section-heading">
@@ -472,6 +476,11 @@
               {% if result.files %}<li>Вложений: <strong>{{ result.files }}</strong></li>{% endif %}
               {% if result.unmatched %}<li>Без связи с сообщением: <strong>{{ result.unmatched }}</strong></li>{% endif %}
             </ul>
+            <p class="notice{% if result.indexing.state == 'ready' %} success{% endif %}" id="import-index-status" role="status"
+               data-chat-id="{{ result.chat_id }}" data-index-state="{{ result.indexing.state }}">
+              <strong data-index-label>{{ result.indexing.label }}.</strong>
+              <span data-index-detail>{{ result.indexing.detail }}</span>
+            </p>
             <div class="actions"><a class="button" href="#plugin">Добавить плагин</a>
               <button type="button" class="secondary" id="import-another">Добавить ещё</button>
             </div>
@@ -499,6 +508,7 @@
                 <p>{{ chat.first[:10] }} — {{ chat.last[:10] }}</p>
                 <small>Сообщений — {{ chat.count }}, вложений — {{ chat.attachments }}{% if chat.unavailable %}, недоступных — {{ chat.unavailable }}{% endif %}.</small>
                 {% if chat.imported_through %}<small>Импорт с телефона по {{ chat.imported_through[:10] }}.</small>{% endif %}
+                {% if chat.indexing %}{{ index_chip(chat.indexing) }}{% endif %}
               </article>
               {% endfor %}
             </div>

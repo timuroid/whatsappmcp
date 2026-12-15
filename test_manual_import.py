@@ -4,17 +4,20 @@ import re
 import tempfile
 import unittest
 import zipfile
+from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
 import import_ui
-from archive import account_state, database, digest, get_meta, put_meta, sync
+from archive import account_state, database, digest, get_meta, index_pending_vectors, put_meta, sync
 from archive_hub import AUTO_LINKS, AUTO_MATCHES, ArchiveHub
+from document_index import index_document, index_document_vectors
 from manual_import import import_file, parse_messages
 from plugin_access import AccessStore
 from retrieval import history_page, lookup
+from test_documents import FakeEmbedder, report
 
 TRANSCRIPT = (
     "\ufeff\u200e[16.05.2019, 08:30:19] Анна: Согласовали компрессор\n"
@@ -61,6 +64,54 @@ class PhoneExportTest(unittest.TestCase):
             voice = lookup(db, "PTT")["matches"][0]["attachments"][0]
             self.assertEqual(voice["status"], "downloaded")
             self.assertEqual(db.execute("SELECT count(*) FROM manual_files").fetchone()[0], 2)
+
+    @unittest.skipUnless(find_spec("numpy"), "OpenAI Embeddings requires NumPy")
+    def test_import_status_tracks_documents_and_embeddings(self):
+        embedder = FakeEmbedder()
+        username = "member.test"
+        AccessStore(self.state).change_user("create", username, name="Member", password="Fixture member password")
+        owner_state = account_state(self.state, username)
+        zipped = io.BytesIO()
+        with zipfile.ZipFile(zipped, "w") as archive:
+            archive.writestr("_chat.txt", "[12.12.2026, 10:00] Анна: <attached: report.pdf>\nИтоги встречи")
+            archive.writestr("report.pdf", report())
+        url = "http://127.0.0.1:8081"
+        with (
+            patch.object(import_ui, "STATE", self.state),
+            patch.object(import_ui, "configured_embedder", return_value=embedder),
+            patch.object(import_ui, "index_document", return_value=0),
+            TestClient(import_ui.app, base_url=url) as client,
+        ):
+            auth = {"Origin": url}
+            response = client.post("/login", headers=auth, follow_redirects=False,
+                                   data={"username": username, "password": "Fixture member password"})
+            self.assertEqual(response.status_code, 303)
+            upload = client.post("/import", headers={**auth, "Accept": "application/json"},
+                                 data={"name": "Созвоны", "order": "dmy", "timezone": "Europe/Moscow"},
+                                 files={"file": ("WhatsApp.zip", zipped.getvalue(), "application/zip")})
+            self.assertEqual(upload.status_code, 200, upload.text)
+            pending = upload.json()["indexing"]
+            self.assertEqual(pending["state"], "indexing")
+            self.assertIn("В очереди 1 из 1", pending["detail"])
+            self.assertIn("Идёт индексация", client.get("/").text)
+            self.assertEqual(index_document(owner_state), 1)
+            self.assertEqual(index_pending_vectors(owner_state, embedder), 1)
+            state = client.get("/api/archive").json()["chats"][0]["indexing"]
+            self.assertEqual(state["state"], "indexing")
+            self.assertIn("Готовим поиск по смыслу", state["detail"])
+            self.assertGreater(index_document_vectors(owner_state, embedder), 0)
+            ready = client.get("/api/archive").json()["chats"][0]["indexing"]
+            self.assertEqual(ready["state"], "ready")
+            self.assertIn("Поиск готов", client.get("/").text)
+            with database(owner_state, writable=True) as db:
+                db.execute("UPDATE documents SET status='partial'")
+            self.assertEqual(client.get("/api/archive").json()["chats"][0]["indexing"]["state"], "partial")
+
+            key = (self.state / "admin.key").read_text().strip()
+            client.post("/login", headers=auth, data={"username": "admin", "password": key})
+            admin = client.get("/api/admin/archive", params={"owner": username}).json()["chats"][0]
+            self.assertEqual(admin["indexing"]["state"], "partial")
+            self.assertIn("Поиск готов с ограничениями", client.get("/admin", params={"owner": username}).text)
 
     def test_reimport_links_captioned_file_without_duplicate(self):
         with io.BytesIO() as zipped:
@@ -285,7 +336,10 @@ class PhoneExportTest(unittest.TestCase):
             filtered = client.get("/api/admin/history", params={"chat": chat, "query": "смета"}).json()
             self.assertEqual(len(filtered["messages"]), 40)
             summary = client.get("/api/archive").json()["chats"]
-            self.assertEqual(summary, [{"chat_id": chat, "name": "Склад", "count": 42, "first_year": 2019}])
+            self.assertEqual(summary, [{
+                "chat_id": chat, "name": "Склад", "count": 42, "first_year": 2019,
+                "indexing": {"state": "ready", "label": "Поиск готов", "detail": ""},
+            }])
             self.assertEqual(first, client.get("/api/archive/history", params={"chat": chat}).json())
             self.assertEqual(messages[0]["attachments"][0]["status"], "downloaded")
             path = "/api/admin/attachments/" + messages[0]["id"] + "/0"

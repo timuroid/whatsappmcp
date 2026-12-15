@@ -5,6 +5,7 @@
       <span class="member-chat-copy">
         <strong data-chat-name>{{ chat.name if chat else '' }}</strong>
         <small data-chat-meta>{% if chat %}Сообщений — {{ chat.count }} · С {{ chat.first_year }} года{% endif %}</small>
+        {{ index_chip(chat.indexing if chat else None) }}
         <small data-chat-sync hidden></small>
       </span>
       {{ icon('chevron') }}
@@ -26,7 +27,8 @@
       <h1 id="chats-title" tabindex="-1">Чаты WhatsApp</h1>
       <button id="add-chat" type="button" aria-controls="member-upload" aria-expanded="false" hidden>{{ icon('plus') }} Добавить архив</button>
     </header>
-    <div id="member-notice" class="notice success" role="status"{% if not result %} hidden{% endif %}>{% if result %}Чат добавлен.{% endif %}</div>
+    <div id="member-notice" class="notice{% if result and result.indexing.state == 'ready' %} success{% endif %}" role="status"
+         {% if result %} data-chat-id="{{ result.chat_id }}" data-index-state="{{ result.indexing.state }}"{% else %} hidden{% endif %}>{% if result %}Чат добавлен. {{ result.indexing.label }}. {{ result.indexing.detail }}{% endif %}</div>
     <section class="member-source" id="member-source" aria-labelledby="member-source-title">
       <h2 class="sr-only" id="member-source-title" tabindex="-1">Подключение WhatsApp</h2>
       <div id="live-error" class="notice error" role="alert" hidden></div>
@@ -66,6 +68,7 @@
         <div>
           <h1 id="history-title" tabindex="-1">История чата</h1>
           <p id="conversation-meta"></p>
+          <span id="conversation-index" class="chip chat-index-chip" hidden></span>
         </div>
         <button id="delete-member-chat" class="quiet icon-button" type="button"
                 aria-label="Удалить чат из архива" title="Удалить чат из архива">{{ icon('trash') }}</button>
